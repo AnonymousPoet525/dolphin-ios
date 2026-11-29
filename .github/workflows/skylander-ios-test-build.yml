@@ -97,16 +97,18 @@ jobs:
             sw_vers
             echo "arch: $(uname -m), cpus: $(sysctl -n hw.ncpu)"
           } | tee "$OUT/xcode-version.txt"
-          if ! xcodebuild -version | head -n 1 | grep -q '^Xcode 26\.'; then
-            echo "::error::Selected Xcode is not 26.x"
-            exit 1
-          fi
+          # Read all output (sed, not head/grep -q): an early-exiting reader can kill xcodebuild with SIGPIPE under pipefail.
+          XCODE_VERSION_LINE=$(xcodebuild -version | sed -n 1p)
+          case "$XCODE_VERSION_LINE" in
+            "Xcode 26."*) echo "Using $XCODE_VERSION_LINE" ;;
+            *) echo "::error::Selected Xcode is not 26.x ($XCODE_VERSION_LINE)"; exit 1 ;;
+          esac
 
       - name: Install build tools (CMake, Ninja, BartyCrouch)
         run: |
           brew install cmake ninja bartycrouch
           {
-            cmake --version | head -n 1
+            cmake --version | sed -n 1p
             echo "ninja $(ninja --version)"
             echo "bartycrouch $(bartycrouch --version 2>/dev/null || echo unknown)"
             python3 --version
