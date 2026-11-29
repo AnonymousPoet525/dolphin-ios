@@ -1,0 +1,199 @@
+# UNOFFICIAL test build of DolphiniOS 5.0.0b6 with the Skylander .sky loading fix
+# (OatmealDome/dolphin-ios#244). Not an official DolphiniOS release; output is a workflow artifact
+# only. No signing credentials or secrets are used.
+name: Skylander fix - unofficial iOS test build
+
+on:
+  push:
+    branches: [skylander-fix-v5.0.0b6]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skylander-ios-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_COMMIT: 7cac54161659421ed95c2cd1c0b0746539a4cd38
+  # Unique, clearly unofficial identifier so the app installs next to the official DolphiniOS.
+  # Resulting bundle ID: dev.skylanderfix.unofficial.DolphiniOS-njb
+  ORG_IDENTIFIER: dev.skylanderfix.unofficial
+  EXPECTED_BUNDLE_ID: dev.skylanderfix.unofficial.DolphiniOS-njb
+  DISPLAY_NAME: DiOS SkyFix Test
+  XCODE_SCHEME: DiOS (NJB)
+  XCODE_CONFIGURATION: Release (Non-Jailbroken)
+  IPA_NAME: DolphiniOS-5.0.0b6-SkylanderFix-UNOFFICIAL-TEST.ipa
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  build-ios:
+    runs-on: macos-26
+    timeout-minutes: 180
+    defaults:
+      run:
+        # Explicit bash runs with -eo pipefail, so "cmd | tee log" fails when cmd fails.
+        shell: bash
+
+    steps:
+      - name: Check out (submodules are initialised separately)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 50
+          submodules: false
+          persist-credentials: false
+
+      - name: Prepare output folder
+        run: |
+          echo "OUT=$RUNNER_TEMP/ci-out" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ci-out"
+
+      - name: Verify source is v5.0.0b6 plus exactly the verified Skylander patch
+        run: bash .github/skylander-test-build/verify-patch.sh 2>&1 | tee "$OUT/patch-verification.txt"
+
+      - name: Initialise pinned submodules (skip Windows-only Qt and FFmpeg-bin)
+        run: |
+          git -c submodule.Externals/Qt.update=none -c submodule.Externals/FFmpeg-bin.update=none \
+            submodule update --init --recursive --depth 1 --jobs 8
+          git submodule status --recursive | tee "$OUT/submodules.txt"
+          if grep -q '^+' "$OUT/submodules.txt"; then
+            echo "::error::A submodule is not at the commit pinned by v5.0.0b6"
+            exit 1
+          fi
+
+      - name: Select Xcode 26
+        run: |
+          ls -d /Applications/Xcode*.app | tee "$OUT/xcode-installed.txt"
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -v -i -E 'beta|_rc' | sort -V | tail -n 1)
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+          fi
+          if [ -z "$XCODE_APP" ]; then
+            echo "::error::No Xcode 26 installation on this runner"
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          if ! xcodebuild -showsdks | grep -q 'iphoneos'; then
+            xcodebuild -downloadPlatform iOS
+          fi
+          {
+            echo "Selected: $XCODE_APP"
+            xcodebuild -version
+            echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+            xcodebuild -showsdks
+            sw_vers
+            echo "arch: $(uname -m), cpus: $(sysctl -n hw.ncpu)"
+          } | tee "$OUT/xcode-version.txt"
+          if ! xcodebuild -version | head -n 1 | grep -q '^Xcode 26\.'; then
+            echo "::error::Selected Xcode is not 26.x"
+            exit 1
+          fi
+
+      - name: Install build tools (CMake, Ninja, BartyCrouch)
+        run: |
+          brew install cmake ninja bartycrouch
+          {
+            cmake --version | head -n 1
+            echo "ninja $(ninja --version)"
+            echo "bartycrouch $(bartycrouch --version 2>/dev/null || echo unknown)"
+            python3 --version
+          } | tee "$OUT/tools.txt"
+
+      - name: Record build configuration
+        run: |
+          {
+            echo "UNOFFICIAL TEST BUILD - not an official DolphiniOS release"
+            echo "commit: $(git rev-parse HEAD)"
+            echo "base: $BASE_COMMIT (upstream tag v5.0.0b6)"
+            echo "scheme: $XCODE_SCHEME"
+            echo "configuration: $XCODE_CONFIGURATION"
+            echo "DOL_PBID_ORGANIZATION_IDENTIFIER: $ORG_IDENTIFIER"
+            echo "expected bundle ID: $EXPECTED_BUNDLE_ID"
+            echo "display name: $DISPLAY_NAME"
+            echo "DOL_BUILD_SOURCE: unofficial (Release.xcconfig default; Firebase is never configured)"
+            echo "GoogleService-Info.plist: repository placeholder, unchanged (no secrets)"
+            echo "code signing: disabled during build; ad-hoc signed by CreateIpa.sh with Public.entitlements"
+          } | tee "$OUT/build-config.txt"
+
+      - name: Build (xcodebuild archive, signing disabled)
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project Source/iOS/App/DolphiniOS.xcodeproj \
+            -scheme "$XCODE_SCHEME" \
+            -configuration "$XCODE_CONFIGURATION" \
+            -archivePath "$RUNNER_TEMP/NonJailbroken.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/build-Xcode" \
+            -sdk iphoneos -destination generic/platform=iOS \
+            -skipPackagePluginValidation -skipMacroValidation \
+            DOL_PBID_ORGANIZATION_IDENTIFIER="$ORG_IDENTIFIER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            2>&1 | tee "$OUT/xcodebuild.log"
+
+      - name: Summarise compiler diagnostics
+        if: always()
+        run: |
+          LOG="$OUT/xcodebuild.log"
+          [ -f "$LOG" ] || exit 0
+          grep -E ': (warning|error): ' "$LOG" | sort -u > "$OUT/diagnostics-all.txt" || true
+          grep -E 'Skylander|EmulationiOSViewController' "$OUT/diagnostics-all.txt" > "$OUT/diagnostics-skylander-files.txt" || true
+          grep -E 'EmulationiOSViewController\.mm|SkylanderFileLoader\.cpp|SkylanderFigure\.cpp|Emulated/Skylanders/Skylander\.cpp' "$LOG" \
+            | grep -E '^(CompileC|\[[0-9]+/[0-9]+\])' > "$OUT/skylander-compile-steps.txt" || true
+          {
+            echo "## Unofficial DolphiniOS Skylander test build"
+            echo
+            echo "- Unique warnings (whole build): $(grep -c ': warning: ' "$OUT/diagnostics-all.txt" || true)"
+            echo "- Unique errors (whole build): $(grep -c ': error: ' "$OUT/diagnostics-all.txt" || true)"
+            echo "- Diagnostics in Skylander/patched files: $(wc -l < "$OUT/diagnostics-skylander-files.txt" | tr -d ' ')"
+            echo
+            echo "Compile steps for the patched files:"
+            echo '```'
+            cut -c1-200 "$OUT/skylander-compile-steps.txt"
+            echo '```'
+            if [ -s "$OUT/diagnostics-skylander-files.txt" ]; then
+              echo "Diagnostics in patched files:"
+              echo '```'
+              cat "$OUT/diagnostics-skylander-files.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package IPA with the project's CreateIpa.sh (ad-hoc signature + Public.entitlements)
+        run: |
+          APP="$RUNNER_TEMP/NonJailbroken.xcarchive/Products/Applications/DolphiniOS.app"
+          # Distinct home-screen name so it can't be mistaken for the official app.
+          plutil -replace CFBundleDisplayName -string "$DISPLAY_NAME" "$APP/Info.plist"
+          bash Source/iOS/App/Project/Scripts/CreateIpa.sh "$APP" - \
+            "$GITHUB_WORKSPACE/Source/iOS/App/Project/Entitlements/Public.entitlements" \
+            "$OUT/$IPA_NAME" 2>&1 | tee "$OUT/create-ipa.log"
+
+      - name: Verify IPA (identity, signatures, entitlements, Skylander code present)
+        run: |
+          bash .github/skylander-test-build/verify-ipa.sh "$OUT/$IPA_NAME" "$EXPECTED_BUNDLE_ID" "$OUT/ipa-verification.txt"
+          {
+            echo
+            echo "IPA verification:"
+            echo '```'
+            cat "$OUT/ipa-verification.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DolphiniOS-5.0.0b6-SkylanderFix-UNOFFICIAL-TEST-ipa
+          path: ${{ env.OUT }}/${{ env.IPA_NAME }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload logs and build information
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-logs-and-config
+          path: |
+            ${{ env.OUT }}/*.txt
+            ${{ env.OUT }}/*.log
+          if-no-files-found: warn
+          retention-days: 30

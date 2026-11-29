@@ -1,0 +1,1310 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index 71ab9cbed70ba1047c1ad2a84b9a7008191f3300..ad50f4644163f20a02aca5f6e61ef55531470170 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -437,6 +437,8 @@ add_library(core
+   IOS/USB/Emulated/Skylanders/Skylander.h
+   IOS/USB/Emulated/Skylanders/SkylanderCrypto.cpp
+   IOS/USB/Emulated/Skylanders/SkylanderCrypto.h
++  IOS/USB/Emulated/Skylanders/SkylanderFileLoader.cpp
++  IOS/USB/Emulated/Skylanders/SkylanderFileLoader.h
+   IOS/USB/Emulated/Skylanders/SkylanderFigure.cpp
+   IOS/USB/Emulated/Skylanders/SkylanderFigure.h
+   IOS/USB/Emulated/WiiSpeak.cpp
+diff --git a/Source/Core/Core/IOS/USB/Emulated/Skylanders/Skylander.cpp b/Source/Core/Core/IOS/USB/Emulated/Skylanders/Skylander.cpp
+index 02b16194d50b4132a25ef4264abbe6b67f12a1f1..70586e156cd10d732a40d53a0a4c6d7a6bb46790 100644
+--- a/Source/Core/Core/IOS/USB/Emulated/Skylanders/Skylander.cpp
++++ b/Source/Core/Core/IOS/USB/Emulated/Skylanders/Skylander.cpp
+@@ -16,6 +16,7 @@
+ #include "Core/HW/Memmap.h"
+ #include "Core/IOS/USB/Emulated/Skylanders/SkylanderCrypto.h"
+ #include "Core/System.h"
++#include "VideoCommon/OnScreenDisplay.h"
+ 
+ namespace IOS::HLE::USB
+ {
+@@ -1254,6 +1255,20 @@ void SkylanderPortal::QueryBlock(u8 sky_num, u8 block, u8* reply_buf)
+   }
+ }
+ 
++// Saves a figure that is on the portal. When saving starts failing, shows an on-screen warning once
++// (not on every write while it keeps failing); the failure is also logged by Save().
++static void SaveFigureAndWarnOnFailure(u8 sky_num, SkylanderFigure& figure)
++{
++  const bool was_failing = figure.LastSaveFailed();
++  if (!figure.Save() && !was_failing)
++  {
++    OSD::AddMessage(fmt::format("Skylander in portal slot {} could not be saved to its file. "
++                                "Progress since its last save will be lost when it is removed.",
++                                sky_num + 1),
++                    OSD::Duration::VERY_LONG, OSD::Color::RED);
++  }
++}
++
+ void SkylanderPortal::WriteBlock(u8 sky_num, u8 block, const u8* to_write_buf, u8* reply_buf)
+ {
+   if (!IsSkylanderNumberValid(sky_num) || !IsBlockNumberValid(block))
+@@ -1268,9 +1283,13 @@ void SkylanderPortal::WriteBlock(u8 sky_num, u8 block, const u8* to_write_buf, u
+ 
+   if (skylander.status & 1)
+   {
++    // The write is acknowledged even if saving to the file fails. The figure's data is updated in
++    // memory, so the game stays consistent with what it reads back, and the protocol's only failure
++    // reply (0x01) means "no figure in this slot", which games don't expect mid-write. The user is
++    // warned instead.
+     reply_buf[1] = (0x10 | sky_num);
+     skylander.figure->SetBlock(block, to_write_buf);
+-    skylander.figure->Save();
++    SaveFigureAndWarnOnFailure(sky_num, *skylander.figure);
+   }
+   else
+   {
+@@ -1287,9 +1306,10 @@ bool SkylanderPortal::RemoveSkylander(u8 sky_num)
+   std::lock_guard lock(sky_mutex);
+   auto& skylander = skylanders[sky_num];
+ 
+-  if (skylander.figure->FileIsOpen())
++  // The slot may never have held a figure (e.g. "Clear All" on a partially filled portal).
++  if (skylander.figure && skylander.figure->FileIsOpen())
+   {
+-    skylander.figure->Save();
++    SaveFigureAndWarnOnFailure(sky_num, *skylander.figure);
+     skylander.figure->Close();
+   }
+ 
+@@ -1304,6 +1324,16 @@ bool SkylanderPortal::RemoveSkylander(u8 sky_num)
+   return false;
+ }
+ 
++bool SkylanderPortal::DidLastSaveFail(u8 sky_num)
++{
++  if (!IsSkylanderNumberValid(sky_num))
++    return false;
++
++  std::lock_guard lock(sky_mutex);
++  const auto& figure = skylanders[sky_num].figure;
++  return figure && figure->LastSaveFailed();
++}
++
+ u8 SkylanderPortal::LoadSkylander(std::unique_ptr<SkylanderFigure> figure)
+ {
+   std::lock_guard lock(sky_mutex);
+diff --git a/Source/Core/Core/IOS/USB/Emulated/Skylanders/Skylander.h b/Source/Core/Core/IOS/USB/Emulated/Skylanders/Skylander.h
+index f9f8f8f616075018e7b3046d545e06c1a27fcb8f..00cfa809978b62d9e6143ff2fedcf194f90d48bc 100644
+--- a/Source/Core/Core/IOS/USB/Emulated/Skylanders/Skylander.h
++++ b/Source/Core/Core/IOS/USB/Emulated/Skylanders/Skylander.h
+@@ -140,6 +140,9 @@ public:
+   void WriteBlock(u8 sky_num, u8 block, const u8* to_write_buf, u8* reply_buf);
+ 
+   bool RemoveSkylander(u8 sky_num);
++  // True if the figure in this slot (including one just removed) could not be saved to its file the
++  // last time it was written. Its progress is then only held in memory.
++  bool DidLastSaveFail(u8 sky_num);
+   u8 LoadSkylander(std::unique_ptr<SkylanderFigure> figure);
+   Skylander* GetSkylander(u8 slot);
+   std::pair<u16, u16> CalculateIDs(const std::array<u8, 0x40 * 0x10>& file_data);
+diff --git a/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.cpp b/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.cpp
+index 9bfa31c928099f972fe9088b54688d02f16d7ffc..a3f1676a74e2d752945594458cb19175d5cca951 100644
+--- a/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.cpp
++++ b/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.cpp
+@@ -13,6 +13,7 @@
+ #include <mbedtls/md5.h>
+ 
+ #include "Common/BitUtils.h"
++#include "Common/CommonFuncs.h"
+ #include "Common/CommonTypes.h"
+ #include "Common/IOFile.h"
+ #include "Common/Logging/Log.h"
+@@ -165,13 +166,37 @@ bool SkylanderFigure::Create(u16 sky_id, u16 sky_var,
+ 
+   PopulateKeys();
+ 
+-  Save();
++  // A figure whose file could not be written was not created.
++  return Save();
++}
++bool SkylanderFigure::Save()
++{
++  m_last_save_failed = true;
++
++  if (!m_sky_file.Seek(0, File::SeekOrigin::Begin) ||
++      !m_sky_file.WriteBytes(m_data.data(), FIGURE_SIZE))
++  {
++    ERROR_LOG_FMT(IOS_USB, "Failed to write Skylander figure data: {}",
++                  Common::LastStrerrorString());
++    return false;
++  }
++
++  // Push the data out of the stdio buffer so progress survives the process being killed while the
++  // figure is still on the portal (e.g. force-closing the app). This is not an fsync: data the OS
++  // has not yet written to storage can still be lost on sudden power loss.
++  if (!m_sky_file.Flush())
++  {
++    ERROR_LOG_FMT(IOS_USB, "Failed to flush Skylander figure data: {}",
++                  Common::LastStrerrorString());
++    return false;
++  }
++
++  m_last_save_failed = false;
+   return true;
+ }
+-void SkylanderFigure::Save()
++bool SkylanderFigure::LastSaveFailed() const
+ {
+-  m_sky_file.Seek(0, File::SeekOrigin::Begin);
+-  m_sky_file.WriteBytes(m_data.data(), FIGURE_SIZE);
++  return m_last_save_failed;
+ }
+ 
+ void SkylanderFigure::GetBlock(u8 index, u8* dest) const
+diff --git a/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.h b/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.h
+index 0e652d66cafd46447bd4e566086d03d7c469c24a..c6742203b8b7cc940750b2fa862a67c424ede8ef 100644
+--- a/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.h
++++ b/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.h
+@@ -64,9 +64,13 @@ public:
+   SkylanderFigure(File::IOFile file);
+   bool Create(u16 sky_id, u16 sky_var,
+               std::optional<std::array<u8, 4>> requested_nuid = std::nullopt);
+-  void Save();
++  // Writes the figure to its file and flushes it. Returns false (and logs) on failure.
++  bool Save();
+   void Close();
+   bool FileIsOpen() const;
++  // True if the most recent Save() failed. Every save writes the whole figure, so once a later save
++  // succeeds the file is complete again.
++  bool LastSaveFailed() const;
+   void GetBlock(u8 index, u8* dest) const;
+   void SetBlock(u8 block, const u8* buf);
+   void DecryptFigure(std::array<u8, FIGURE_SIZE>* dest) const;
+@@ -81,5 +85,6 @@ private:
+ 
+   File::IOFile m_sky_file;
+   std::array<u8, FIGURE_SIZE> m_data;
++  bool m_last_save_failed = false;
+ };
+ }  // namespace IOS::HLE::USB
+diff --git a/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFileLoader.cpp b/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFileLoader.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6bbe344fdcbe6302804a9bfd5436281aa5a1bcf
+--- /dev/null
++++ b/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFileLoader.cpp
+@@ -0,0 +1,84 @@
++// Copyright 2026 DolphiniOS Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/IOS/USB/Emulated/Skylanders/SkylanderFileLoader.h"
++
++#include <cerrno>
++
++namespace IOS::HLE::USB
++{
++static bool IsPermissionError(int error)
++{
++  return error == EACCES || error == EPERM || error == EROFS;
++}
++
++SkylanderFileOpenResult OpenSkylanderFile(const std::string& path)
++{
++  SkylanderFileOpenResult result;
++
++  errno = 0;
++  if (!result.file.Open(path, "r+b"))
++  {
++    const int read_write_error = errno;
++    result.error_code = read_write_error;
++
++    if (IsPermissionError(read_write_error))
++    {
++      // The location may be read-only (for example, some file providers). Use the figure without
++      // saving rather than refusing to load it.
++      errno = 0;
++      if (result.file.Open(path, "rb"))
++      {
++        result.read_only = true;
++        result.error_code = 0;
++      }
++      else if (errno != 0)
++      {
++        result.error_code = errno;
++      }
++    }
++
++    if (!result.file.IsOpen())
++    {
++      result.status = SkylanderFileStatus::OpenFailed;
++      return result;
++    }
++  }
++
++  result.file_size = result.file.GetSize();
++  if (result.file_size < FIGURE_SIZE)
++  {
++    result.file.Close();
++    result.status = SkylanderFileStatus::TooSmall;
++    return result;
++  }
++
++  if (!result.file.Seek(0, File::SeekOrigin::Begin) ||
++      !result.file.ReadBytes(result.data.data(), result.data.size()) ||
++      !result.file.Seek(0, File::SeekOrigin::Begin))
++  {
++    result.file.Close();
++    result.status = SkylanderFileStatus::ReadFailed;
++    return result;
++  }
++
++  result.status = SkylanderFileStatus::Success;
++  return result;
++}
++
++std::string_view SkylanderFileStatusToString(SkylanderFileStatus status)
++{
++  switch (status)
++  {
++  case SkylanderFileStatus::Success:
++    return "Success";
++  case SkylanderFileStatus::OpenFailed:
++    return "Failed to open the Skylander file";
++  case SkylanderFileStatus::TooSmall:
++    return "The Skylander file is too small to be a figure dump";
++  case SkylanderFileStatus::ReadFailed:
++    return "Failed to read the Skylander file";
++  }
++  return "Unknown error";
++}
++}  // namespace IOS::HLE::USB
+diff --git a/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFileLoader.h b/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFileLoader.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b93f12c183eb936f8bcd6efc40d1e1709e2317d
+--- /dev/null
++++ b/Source/Core/Core/IOS/USB/Emulated/Skylanders/SkylanderFileLoader.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 DolphiniOS Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <string>
++#include <string_view>
++
++#include "Common/CommonTypes.h"
++#include "Common/IOFile.h"
++#include "Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.h"
++
++namespace IOS::HLE::USB
++{
++enum class SkylanderFileStatus
++{
++  Success,
++  // The file could not be opened at all (missing, or no permission to access it).
++  OpenFailed,
++  // The file is shorter than a full figure dump (FIGURE_SIZE bytes).
++  TooSmall,
++  // An I/O error occurred while reading the dump.
++  ReadFailed,
++};
++
++struct SkylanderFileOpenResult
++{
++  SkylanderFileStatus status = SkylanderFileStatus::OpenFailed;
++  // True if write access was denied and the file was opened read-only instead. The figure is
++  // usable, but changes the game makes to it will not be saved back to the file.
++  bool read_only = false;
++  // errno from the failed open, or 0 if opening succeeded.
++  int error_code = 0;
++  u64 file_size = 0;
++  // Positioned at the start of the file. Only open when status is Success.
++  File::IOFile file;
++  // The first FIGURE_SIZE bytes of the file. Only valid when status is Success.
++  std::array<u8, FIGURE_SIZE> data{};
++};
++
++// Opens a Skylander figure dump and reads its contents. Read/write access is tried first so the
++// game can save progress back to the file; if that is refused with a permission error the file is
++// opened read-only. The validation rules match the desktop loader: any file of at least
++// FIGURE_SIZE bytes is accepted, and only the first FIGURE_SIZE bytes are used.
++SkylanderFileOpenResult OpenSkylanderFile(const std::string& path);
++
++std::string_view SkylanderFileStatusToString(SkylanderFileStatus status);
++}  // namespace IOS::HLE::USB
+diff --git a/Source/Core/DolphinLib.props b/Source/Core/DolphinLib.props
+index 062d7f979a17fb10d30cc6966493a522a5ba3c0d..cc536919ff68e821e4eb3c9445401073cdaea980 100644
+--- a/Source/Core/DolphinLib.props
++++ b/Source/Core/DolphinLib.props
+@@ -414,6 +414,7 @@
+     <ClInclude Include="Core\IOS\USB\Emulated\Microphone.h" />
+     <ClInclude Include="Core\IOS\USB\Emulated\Skylanders\Skylander.h" />
+     <ClInclude Include="Core\IOS\USB\Emulated\Skylanders\SkylanderCrypto.h" />
++    <ClInclude Include="Core\IOS\USB\Emulated\Skylanders\SkylanderFileLoader.h" />
+     <ClInclude Include="Core\IOS\USB\Emulated\Skylanders\SkylanderFigure.h" />
+     <ClInclude Include="Core\IOS\USB\Emulated\WiiSpeak.h" />
+     <ClInclude Include="Core\IOS\USB\Host.h" />
+@@ -1092,6 +1093,7 @@
+     <ClCompile Include="Core\IOS\USB\Emulated\Microphone.cpp" />
+     <ClCompile Include="Core\IOS\USB\Emulated\Skylanders\Skylander.cpp" />
+     <ClCompile Include="Core\IOS\USB\Emulated\Skylanders\SkylanderCrypto.cpp" />
++    <ClCompile Include="Core\IOS\USB\Emulated\Skylanders\SkylanderFileLoader.cpp" />
+     <ClCompile Include="Core\IOS\USB\Emulated\Skylanders\SkylanderFigure.cpp" />
+     <ClCompile Include="Core\IOS\USB\Emulated\WiiSpeak.cpp" />
+     <ClCompile Include="Core\IOS\USB\Host.cpp" />
+diff --git a/Source/UnitTests/Core/CMakeLists.txt b/Source/UnitTests/Core/CMakeLists.txt
+index 865064ed68d991b64e79ecf726c1fe35a045c22a..6e1edb4f23dd3b62f014b8447ed9cb13eb75d8e2 100644
+--- a/Source/UnitTests/Core/CMakeLists.txt
++++ b/Source/UnitTests/Core/CMakeLists.txt
+@@ -17,6 +17,7 @@ add_dolphin_test(ESFormatsTest IOS/ES/FormatsTest.cpp)
+ add_dolphin_test(FileSystemTest IOS/FS/FileSystemTest.cpp)
+ 
+ add_dolphin_test(SkylandersTest IOS/USB/SkylandersTest.cpp)
++add_dolphin_test(SkylanderFileLoaderTest IOS/USB/SkylanderFileLoaderTest.cpp)
+ 
+ if(_M_X86_64)
+   add_dolphin_test(PowerPCTest
+diff --git a/Source/UnitTests/Core/IOS/USB/SkylanderFileLoaderTest.cpp b/Source/UnitTests/Core/IOS/USB/SkylanderFileLoaderTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f8f5670b31249ce8d0ed61a19700e32afd79f6d
+--- /dev/null
++++ b/Source/UnitTests/Core/IOS/USB/SkylanderFileLoaderTest.cpp
+@@ -0,0 +1,477 @@
++// Copyright 2026 DolphiniOS Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#ifdef _WIN32
++#include <fcntl.h>
++#include <io.h>
++#include <share.h>
++#endif
++
++#include "Common/CommonTypes.h"
++#include "Common/FileUtil.h"
++#include "Common/IOFile.h"
++#include "Common/StringUtil.h"
++#include "Core/IOS/USB/Emulated/Skylanders/Skylander.h"
++#include "Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.h"
++#include "Core/IOS/USB/Emulated/Skylanders/SkylanderFileLoader.h"
++
++using IOS::HLE::USB::FIGURE_SIZE;
++using IOS::HLE::USB::OpenSkylanderFile;
++using IOS::HLE::USB::SkylanderFigure;
++using IOS::HLE::USB::SkylanderFileStatus;
++using IOS::HLE::USB::SkylanderPortal;
++
++namespace
++{
++class SkylanderFileLoaderTest : public testing::Test
++{
++protected:
++  SkylanderFileLoaderTest() : m_dir(File::CreateTempDir()) {}
++
++  ~SkylanderFileLoaderTest() override
++  {
++    for (const std::string& path : m_read_only_files)
++      SetReadOnly(path, false);
++    if (!m_dir.empty())
++      File::DeleteDirRecursively(m_dir);
++  }
++
++  void SetUp() override { ASSERT_FALSE(m_dir.empty()); }
++
++  // Creates a real, encrypted figure dump the same way the desktop "Create" button does.
++  std::string CreateFigure(const std::string& name, u16 id, u16 variant, std::array<u8, 4> nuid)
++  {
++    const std::string path = m_dir + "/" + name;
++    SkylanderFigure figure(path);
++    EXPECT_TRUE(figure.Create(id, variant, nuid));
++    figure.Close();
++    return path;
++  }
++
++  std::string CreateRawFile(const std::string& name, const std::vector<u8>& contents)
++  {
++    const std::string path = m_dir + "/" + name;
++    File::IOFile file(path, "wb");
++    EXPECT_TRUE(file.IsOpen());
++    if (!contents.empty())
++      EXPECT_TRUE(file.WriteBytes(contents.data(), contents.size()));
++    return path;
++  }
++
++  static std::vector<u8> ReadAll(const std::string& path)
++  {
++    File::IOFile file(path, "rb");
++    std::vector<u8> data(file.GetSize());
++    if (!data.empty())
++      EXPECT_TRUE(file.ReadBytes(data.data(), data.size()));
++    return data;
++  }
++
++  // Reads a file without conflicting with a handle that already has it open for writing (on
++  // Windows, std::ifstream opens with full sharing, unlike fopen).
++  static std::vector<u8> ReadAllShared(const std::string& path)
++  {
++    std::ifstream stream(StringToPath(path), std::ios::binary);
++    EXPECT_TRUE(stream.is_open());
++    return std::vector<u8>(std::istreambuf_iterator<char>(stream), {});
++  }
++
++  // A stream holding a figure-sized file whose buffered writes succeed but whose flush to the OS
++  // fails, so a failure can only be detected by checking Flush(). Null if this platform has no way
++  // to set that up.
++  std::FILE* OpenFlushFailingStream()
++  {
++#if defined(_WIN32)
++    const std::string path = CreateFigure("flushfail" + std::to_string(m_flush_fail_count++) + ".sky",
++                                          0x1D6, 0x3000, {1, 2, 3, 4});
++    // The stream is opened for update, but the descriptor underneath only allows reading.
++    const int fd = _wopen(UTF8ToWString(path).c_str(), _O_RDONLY | _O_BINARY);
++    return fd < 0 ? nullptr : _fdopen(fd, "r+b");
++#elif defined(__linux__)
++    // Writes to /dev/full fail with ENOSPC; reads return zeros.
++    return std::fopen("/dev/full", "r+b");
++#else
++    return nullptr;
++#endif
++  }
++
++  // Returns false if the current user can still write to read-only files (e.g. running as root),
++  // in which case read-only behavior can't be tested.
++  bool MakeReadOnly(const std::string& path)
++  {
++    SetReadOnly(path, true);
++    m_read_only_files.push_back(path);
++    return !File::IOFile(path, "r+b").IsOpen();
++  }
++
++  static void SetReadOnly(const std::string& path, bool read_only)
++  {
++    namespace fs = std::filesystem;
++    const fs::perms perms = read_only ? fs::perms::owner_read | fs::perms::group_read |
++                                            fs::perms::others_read :
++                                        fs::perms::owner_read | fs::perms::owner_write;
++    std::error_code ec;
++    fs::permissions(StringToPath(path), perms, fs::perm_options::replace, ec);
++  }
++
++  std::string m_dir;
++  std::vector<std::string> m_read_only_files;
++  int m_flush_fail_count = 0;
++};
++}  // namespace
++
++TEST_F(SkylanderFileLoaderTest, LoadsValidDump)
++{
++  const std::string path = CreateFigure("spyro.sky", 0x1D6, 0x3000, {0x01, 0x23, 0x45, 0x67});
++  const std::vector<u8> expected = ReadAll(path);
++  ASSERT_EQ(expected.size(), FIGURE_SIZE);
++
++  auto result = OpenSkylanderFile(path);
++  ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++  EXPECT_FALSE(result.read_only);
++  EXPECT_EQ(result.error_code, 0);
++  EXPECT_EQ(result.file_size, FIGURE_SIZE);
++  EXPECT_TRUE(result.file.IsOpen());
++  EXPECT_EQ(result.file.Tell(), 0u);
++  EXPECT_TRUE(std::equal(result.data.begin(), result.data.end(), expected.begin()));
++
++  SkylanderPortal portal;
++  EXPECT_EQ(portal.CalculateIDs(result.data), std::make_pair(u16(0x1D6), u16(0x3000)));
++}
++
++TEST_F(SkylanderFileLoaderTest, AcceptsLargerDumpLikeDesktop)
++{
++  std::vector<u8> contents(FIGURE_SIZE * 2, 0xAB);
++  contents[0] = 0x42;
++  const std::string path = CreateRawFile("big.dump", contents);
++
++  auto result = OpenSkylanderFile(path);
++  ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++  EXPECT_EQ(result.file_size, FIGURE_SIZE * 2);
++  EXPECT_EQ(result.data[0], 0x42);
++  EXPECT_EQ(result.data[FIGURE_SIZE - 1], 0xAB);
++}
++
++TEST_F(SkylanderFileLoaderTest, RejectsTruncatedDump)
++{
++  const std::string path = CreateRawFile("short.sky", std::vector<u8>(FIGURE_SIZE - 1, 0));
++
++  auto result = OpenSkylanderFile(path);
++  EXPECT_EQ(result.status, SkylanderFileStatus::TooSmall);
++  EXPECT_EQ(result.file_size, FIGURE_SIZE - 1);
++  EXPECT_FALSE(result.file.IsOpen());
++}
++
++TEST_F(SkylanderFileLoaderTest, RejectsEmptyFile)
++{
++  const std::string path = CreateRawFile("empty.sky", {});
++
++  auto result = OpenSkylanderFile(path);
++  EXPECT_EQ(result.status, SkylanderFileStatus::TooSmall);
++  EXPECT_EQ(result.file_size, 0u);
++  EXPECT_FALSE(result.file.IsOpen());
++}
++
++TEST_F(SkylanderFileLoaderTest, ReportsMissingFile)
++{
++  auto result = OpenSkylanderFile(m_dir + "/does-not-exist.sky");
++  EXPECT_EQ(result.status, SkylanderFileStatus::OpenFailed);
++  EXPECT_EQ(result.error_code, ENOENT);
++  EXPECT_FALSE(result.file.IsOpen());
++}
++
++TEST_F(SkylanderFileLoaderTest, HandlesNonAsciiPath)
++{
++  // Files picked on iOS are passed as UTF-8 file system paths.
++  const std::string path = CreateFigure("Sp\xC3\xBDro \xE2\x80\x93 T\xC3\xA9st.sky", 0x1D6, 0x3000,
++                                        {0x01, 0x23, 0x45, 0x67});
++
++  auto result = OpenSkylanderFile(path);
++  EXPECT_EQ(result.status, SkylanderFileStatus::Success);
++}
++
++TEST_F(SkylanderFileLoaderTest, FallsBackToReadOnly)
++{
++  const std::string path = CreateFigure("readonly.sky", 0x1D6, 0x3000, {0x01, 0x23, 0x45, 0x67});
++  if (!MakeReadOnly(path))
++    GTEST_SKIP() << "Read-only files are writable by this user";
++
++  auto result = OpenSkylanderFile(path);
++  ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++  EXPECT_TRUE(result.read_only);
++  EXPECT_EQ(result.error_code, 0);
++
++  // The figure is usable on the portal; saving silently fails instead of crashing.
++  const std::vector<u8> before = ReadAll(path);
++  SkylanderPortal portal;
++  const u8 slot = portal.LoadSkylander(std::make_unique<SkylanderFigure>(std::move(result.file)));
++  ASSERT_NE(slot, 0xFF);
++  std::array<u8, 0x10> block{};
++  block.fill(0x5A);
++  portal.GetSkylander(slot)->figure->SetBlock(8, block.data());
++  EXPECT_TRUE(portal.RemoveSkylander(slot));
++  EXPECT_EQ(ReadAll(path), before);
++}
++
++TEST_F(SkylanderFileLoaderTest, PortalSavesChangesBackToFile)
++{
++  const std::string path = CreateFigure("save.sky", 0x1D6, 0x3000, {0x01, 0x23, 0x45, 0x67});
++
++  auto result = OpenSkylanderFile(path);
++  ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++
++  SkylanderPortal portal;
++  const u8 slot = portal.LoadSkylander(std::make_unique<SkylanderFigure>(std::move(result.file)));
++  ASSERT_NE(slot, 0xFF);
++
++  std::array<u8, 0x10> block{};
++  block.fill(0x5A);
++  portal.GetSkylander(slot)->figure->SetBlock(8, block.data());
++  EXPECT_TRUE(portal.RemoveSkylander(slot));
++
++  const std::vector<u8> saved = ReadAll(path);
++  ASSERT_EQ(saved.size(), FIGURE_SIZE);
++  EXPECT_TRUE(std::equal(block.begin(), block.end(), saved.begin() + 8 * 0x10));
++}
++
++TEST_F(SkylanderFileLoaderTest, GameWritesAreFlushedWhileFigureIsLoaded)
++{
++  // If the app is force-closed while a figure is on the portal, progress the game has written must
++  // already be in the file, not sitting in the C stdio buffer of the still-open handle.
++  const std::string path = CreateFigure("flush.sky", 0x1D6, 0x3000, {0x01, 0x23, 0x45, 0x67});
++
++  // Open with full sharing so the file can be inspected while the figure holds it open for writing
++  // (plain fopen on Windows denies other handles). This is the same kind of buffered stdio stream
++  // that OpenSkylanderFile returns.
++#ifdef _WIN32
++  std::FILE* stream = _wfsopen(UTF8ToWString(path).c_str(), L"r+b", _SH_DENYNO);
++#else
++  std::FILE* stream = std::fopen(path.c_str(), "r+b");
++#endif
++  ASSERT_NE(stream, nullptr);
++
++  SkylanderPortal portal;
++  const u8 slot = portal.LoadSkylander(std::make_unique<SkylanderFigure>(File::IOFile(stream)));
++  ASSERT_NE(slot, 0xFF);
++
++  std::array<u8, 0x10> block{};
++  block.fill(0xA5);
++  std::array<u8, 64> reply{};
++  portal.WriteBlock(slot, 8, block.data(), reply.data());
++  ASSERT_TRUE(portal.GetSkylander(slot)->figure->FileIsOpen());
++
++  // Read through an independent handle that tolerates the figure's open write handle.
++  const std::vector<u8> on_disk = ReadAllShared(path);
++  ASSERT_EQ(on_disk.size(), FIGURE_SIZE);
++  EXPECT_TRUE(std::equal(block.begin(), block.end(), on_disk.begin() + 8 * 0x10));
++
++  EXPECT_TRUE(portal.GetSkylander(slot)->figure->Save());
++  EXPECT_TRUE(portal.RemoveSkylander(slot));
++}
++
++TEST_F(SkylanderFileLoaderTest, SaveReportsWriteFailure)
++{
++  const std::string path = CreateFigure("ro_save.sky", 0x1D6, 0x3000, {0x01, 0x23, 0x45, 0x67});
++  if (!MakeReadOnly(path))
++    GTEST_SKIP() << "Read-only files are writable by this user";
++
++  auto result = OpenSkylanderFile(path);
++  ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++  ASSERT_TRUE(result.read_only);
++
++  SkylanderFigure figure(std::move(result.file));
++  EXPECT_FALSE(figure.Save());
++}
++
++TEST_F(SkylanderFileLoaderTest, SaveReportsFlushFailure)
++{
++  const auto open_failing_stream = [this] { return OpenFlushFailingStream(); };
++
++  std::FILE* probe_stream = open_failing_stream();
++  if (!probe_stream)
++    GTEST_SKIP() << "No way to make a flush fail on this platform";
++
++  // Confirm the setup: the write is accepted into the buffer, and only the flush fails.
++  {
++    File::IOFile probe(probe_stream);
++    std::array<u8, FIGURE_SIZE> data{};
++    ASSERT_TRUE(probe.ReadBytes(data.data(), data.size()));
++    ASSERT_TRUE(probe.Seek(0, File::SeekOrigin::Begin));
++    ASSERT_TRUE(probe.WriteBytes(data.data(), data.size()));
++    ASSERT_FALSE(probe.Flush());
++  }
++
++  std::FILE* stream = open_failing_stream();
++  ASSERT_NE(stream, nullptr);
++  SkylanderFigure figure{File::IOFile(stream)};
++  EXPECT_FALSE(figure.Save());
++}
++
++TEST_F(SkylanderFileLoaderTest, WriteFailureKeepsGameAckAndIsFlagged)
++{
++  // A failed save must not change what the emulated portal tells the game: the write is still
++  // acknowledged and the data reads back from memory. The failure is flagged for the frontend.
++  const std::string path = CreateFigure("ro_ack.sky", 0x1D6, 0x3000, {0x01, 0x23, 0x45, 0x67});
++  if (!MakeReadOnly(path))
++    GTEST_SKIP() << "Read-only files are writable by this user";
++
++  auto result = OpenSkylanderFile(path);
++  ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++  ASSERT_TRUE(result.read_only);
++
++  SkylanderPortal portal;
++  const u8 slot = portal.LoadSkylander(std::make_unique<SkylanderFigure>(std::move(result.file)));
++  ASSERT_NE(slot, 0xFF);
++  EXPECT_FALSE(portal.DidLastSaveFail(slot));
++
++  std::array<u8, 0x10> block{};
++  block.fill(0x3C);
++  for (int attempt = 0; attempt < 2; attempt++)
++  {
++    std::array<u8, 64> reply{};
++    portal.WriteBlock(slot, 8, block.data(), reply.data());
++    EXPECT_EQ(reply[0], 'W');
++    EXPECT_EQ(reply[1], 0x10 | slot);
++    EXPECT_EQ(reply[2], 8);
++    EXPECT_TRUE(portal.DidLastSaveFail(slot));
++  }
++
++  std::array<u8, 64> query{};
++  portal.QueryBlock(slot, 8, query.data());
++  EXPECT_EQ(query[1], 0x10 | slot);
++  EXPECT_TRUE(std::equal(block.begin(), block.end(), query.begin() + 3));
++
++  // Still flagged after removal, so the frontend can warn when the user clears the figure.
++  EXPECT_TRUE(portal.RemoveSkylander(slot));
++  EXPECT_TRUE(portal.DidLastSaveFail(slot));
++}
++
++TEST_F(SkylanderFileLoaderTest, SuccessfulSavesAreNotFlagged)
++{
++  const std::string path = CreateFigure("ok_flag.sky", 0x1D6, 0x3000, {0x01, 0x23, 0x45, 0x67});
++  auto result = OpenSkylanderFile(path);
++  ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++
++  SkylanderPortal portal;
++  const u8 slot = portal.LoadSkylander(std::make_unique<SkylanderFigure>(std::move(result.file)));
++  ASSERT_NE(slot, 0xFF);
++
++  std::array<u8, 0x10> block{};
++  std::array<u8, 64> reply{};
++  portal.WriteBlock(slot, 8, block.data(), reply.data());
++  EXPECT_EQ(reply[1], 0x10 | slot);
++  EXPECT_FALSE(portal.DidLastSaveFail(slot));
++
++  EXPECT_TRUE(portal.RemoveSkylander(slot));
++  EXPECT_FALSE(portal.DidLastSaveFail(slot));
++
++  // Empty and out-of-range slots report no failure.
++  EXPECT_FALSE(portal.DidLastSaveFail(MAX_SKYLANDERS - 1));
++  EXPECT_FALSE(portal.DidLastSaveFail(MAX_SKYLANDERS));
++}
++
++TEST_F(SkylanderFileLoaderTest, FinalSaveFailureOnRemoveIsFlagged)
++{
++  // No game writes, so the only save is the one RemoveSkylander does.
++  const std::string path = CreateFigure("ro_remove.sky", 0x1D6, 0x3000, {0x01, 0x23, 0x45, 0x67});
++  if (!MakeReadOnly(path))
++    GTEST_SKIP() << "Read-only files are writable by this user";
++
++  auto result = OpenSkylanderFile(path);
++  ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++
++  SkylanderPortal portal;
++  const u8 slot = portal.LoadSkylander(std::make_unique<SkylanderFigure>(std::move(result.file)));
++  ASSERT_NE(slot, 0xFF);
++  EXPECT_FALSE(portal.DidLastSaveFail(slot));
++
++  EXPECT_TRUE(portal.RemoveSkylander(slot));
++  EXPECT_TRUE(portal.DidLastSaveFail(slot));
++}
++
++TEST_F(SkylanderFileLoaderTest, CreateReportsSaveFailure)
++{
++  // Creating a figure whose file can't be written used to report success.
++  std::FILE* stream = OpenFlushFailingStream();
++  if (!stream)
++    GTEST_SKIP() << "No way to make a flush fail on this platform";
++
++  SkylanderFigure figure{File::IOFile(stream)};
++  EXPECT_FALSE(figure.Create(0x1D6, 0x3000, std::array<u8, 4>{0x01, 0x23, 0x45, 0x67}));
++  EXPECT_TRUE(figure.LastSaveFailed());
++}
++
++TEST_F(SkylanderFileLoaderTest, RepeatedLoadsAndSwapping)
++{
++  // Swap Force swappers are two figures (top and bottom halves); swapping one half is removing it
++  // and loading another while the other half stays on the portal.
++  const std::string top = CreateFigure("top.sky", 0x0BB8, 0x0000, {0x11, 0x11, 0x11, 0x11});
++  const std::string bottom_a = CreateFigure("bottom_a.sky", 0x0FA0, 0x0000, {0x22, 0x22, 0x22, 0x22});
++  const std::string bottom_b = CreateFigure("bottom_b.sky", 0x0FA1, 0x0000, {0x33, 0x33, 0x33, 0x33});
++
++  SkylanderPortal portal;
++  const auto load = [&](const std::string& path) {
++    auto result = OpenSkylanderFile(path);
++    EXPECT_EQ(result.status, SkylanderFileStatus::Success);
++    return portal.LoadSkylander(std::make_unique<SkylanderFigure>(std::move(result.file)));
++  };
++
++  const u8 top_slot = load(top);
++  const u8 bottom_a_slot = load(bottom_a);
++  ASSERT_NE(top_slot, 0xFF);
++  ASSERT_NE(bottom_a_slot, 0xFF);
++  EXPECT_NE(top_slot, bottom_a_slot);
++
++  EXPECT_TRUE(portal.RemoveSkylander(bottom_a_slot));
++  const u8 bottom_b_slot = load(bottom_b);
++  ASSERT_NE(bottom_b_slot, 0xFF);
++  EXPECT_NE(bottom_b_slot, top_slot);
++
++  // Putting a previously removed figure back returns it to the slot it last occupied.
++  EXPECT_TRUE(portal.RemoveSkylander(top_slot));
++  EXPECT_EQ(load(top), top_slot);
++}
++
++TEST_F(SkylanderFileLoaderTest, PortalFull)
++{
++  // Separate files: Windows doesn't allow opening a file that is already open for writing.
++  const auto create = [&](u8 i) {
++    return CreateFigure("figure" + std::to_string(i) + ".sky", 0x1D6, 0x3000,
++                        {0x01, 0x23, 0x45, static_cast<u8>(i)});
++  };
++
++  SkylanderPortal portal;
++  for (u8 i = 0; i < MAX_SKYLANDERS; i++)
++  {
++    auto result = OpenSkylanderFile(create(i));
++    ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++    EXPECT_NE(portal.LoadSkylander(std::make_unique<SkylanderFigure>(std::move(result.file))),
++              0xFF);
++  }
++
++  auto result = OpenSkylanderFile(create(MAX_SKYLANDERS));
++  ASSERT_EQ(result.status, SkylanderFileStatus::Success);
++  EXPECT_EQ(portal.LoadSkylander(std::make_unique<SkylanderFigure>(std::move(result.file))), 0xFF);
++}
++
++TEST_F(SkylanderFileLoaderTest, RemovingEmptySlotsIsSafe)
++{
++  // "Clear All" removes every slot, including ones that never held a figure.
++  SkylanderPortal portal;
++  for (u8 i = 0; i < MAX_SKYLANDERS; i++)
++    EXPECT_FALSE(portal.RemoveSkylander(i));
++}
+diff --git a/Source/UnitTests/UnitTests.vcxproj b/Source/UnitTests/UnitTests.vcxproj
+index 6725c1cc23db83c74fa2b75cb07b1ca553115af6..7b34659079ea781220a2c0a1972f85ee5a666400 100644
+--- a/Source/UnitTests/UnitTests.vcxproj
++++ b/Source/UnitTests/UnitTests.vcxproj
+@@ -68,6 +68,7 @@
+     <ClCompile Include="Core\DSP\HermesText.cpp" />
+     <ClCompile Include="Core\IOS\ES\FormatsTest.cpp" />
+     <ClCompile Include="Core\IOS\FS\FileSystemTest.cpp" />
++    <ClCompile Include="Core\IOS\USB\SkylanderFileLoaderTest.cpp" />
+     <ClCompile Include="Core\IOS\USB\SkylandersTest.cpp" />
+     <ClCompile Include="Core\MMIOTest.cpp" />
+     <ClCompile Include="Core\PageFaultTest.cpp" />
+diff --git a/Source/iOS/App/DolphiniOS/UI/Emulation/EmulationiOSViewController.h b/Source/iOS/App/DolphiniOS/UI/Emulation/EmulationiOSViewController.h
+index de1b72881dc354baebc4b0b2469233c3ef6790aa..2fb73952e16a60787355c8fde61d0b1a0f2757fe 100644
+--- a/Source/iOS/App/DolphiniOS/UI/Emulation/EmulationiOSViewController.h
++++ b/Source/iOS/App/DolphiniOS/UI/Emulation/EmulationiOSViewController.h
+@@ -18,8 +18,6 @@ NS_ASSUME_NONNULL_BEGIN
+ 
+ @property (strong, nonatomic) IBOutletCollection(TCView) NSArray* touchPads;
+ 
+-@property unsigned int skylanderSlot;
+-
+ @end
+ 
+ NS_ASSUME_NONNULL_END
+diff --git a/Source/iOS/App/DolphiniOS/UI/Emulation/EmulationiOSViewController.mm b/Source/iOS/App/DolphiniOS/UI/Emulation/EmulationiOSViewController.mm
+index 725aa1d3e2d8f9c2f7e93f5d0aaca878aa6c8330..82f506ff4882809ab47e28367351957234c9d2af 100644
+--- a/Source/iOS/App/DolphiniOS/UI/Emulation/EmulationiOSViewController.mm
++++ b/Source/iOS/App/DolphiniOS/UI/Emulation/EmulationiOSViewController.mm
+@@ -5,7 +5,12 @@
+ 
+ #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+ 
++#import <cerrno>
++#import <cstring>
++#import <memory>
++
+ #import "Common/IOFile.h"
++#import "Common/Logging/Log.h"
+ 
+ #import "Core/ConfigManager.h"
+ #import "Core/Config/iOSSettings.h"
+@@ -16,6 +21,8 @@
+ #import "Core/HW/Wiimote.h"
+ #import "Core/HW/WiimoteEmu/WiimoteEmu.h"
+ #import "Core/IOS/USB/Emulated/Skylanders/Skylander.h"
++#import "Core/IOS/USB/Emulated/Skylanders/SkylanderFileLoader.h"
++#import "Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.h"
+ #import "Core/State.h"
+ #import "Core/System.h"
+ 
+@@ -24,6 +31,7 @@
+ #import "VideoCommon/Present.h"
+ 
+ #import "EmulationCoordinator.h"
++#import "FoundationStringUtil.h"
+ #import "HostNotifications.h"
+ #import "HostQueue.h"
+ #import "LocalizationUtil.h"
+@@ -44,11 +52,29 @@ typedef NS_ENUM(NSInteger, DOLEmulationVisibleTouchPad) {
+ @implementation EmulationiOSViewController {
+   DOLEmulationVisibleTouchPad _visibleTouchPad;
+   int _stateSlot;
++
++  // Portal slot -> security-scoped URL of the figure in that slot. The figure keeps its file open
++  // (the game writes progress back to it), so access is held until the figure is removed.
++  NSMutableDictionary<NSNumber*, NSURL*>* _skylanderScopedURLs;
++  // Portal slot -> display name of the figure in that slot.
++  NSMutableDictionary<NSNumber*, NSString*>* _skylanderNames;
++  // Set on the main queue when emulation ends, so a load still in flight is discarded.
++  BOOL _skylanderEmulationEnded;
++}
++
++- (void)dealloc {
++  if (_skylanderNames.count > 0) {
++    // Save and close any figures still on the portal and release their file access.
++    [self removeAllSkylanders];
++  }
+ }
+ 
+ - (void)viewDidLoad {
+   [super viewDidLoad];
+ 
++  _skylanderScopedURLs = [[NSMutableDictionary alloc] init];
++  _skylanderNames = [[NSMutableDictionary alloc] init];
++
+   for (int i = 0; i < [self.touchPads count]; i++) {
+     TCView* padView = self.touchPads[i];
+ 
+@@ -240,40 +266,23 @@ typedef NS_ENUM(NSInteger, DOLEmulationVisibleTouchPad) {
+                                        preferredStyle:UIAlertControllerStyleAlert];
+         UIAlertAction* loadAction = [UIAlertAction actionWithTitle:@"Load" style:UIAlertActionStyleDefault
+                                                        handler:^(UIAlertAction* action) {
+-            NSArray<UTType*>* types = @[
+-                [UTType exportedTypeWithIdentifier:@"me.oatmealdome.dolphinios.skylander-dumps"]
+-              ];
+-            UIDocumentPickerViewController* pickerController = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types];
+-            pickerController.delegate = self;
+-            pickerController.modalPresentationStyle = UIModalPresentationPageSheet;
+-            pickerController.allowsMultipleSelection = false;
+-
+-            [self presentViewController:pickerController animated:true completion:nil];
+-
++            [self presentSkylanderPicker];
+         }];
+         UIAlertAction* clearAction = [UIAlertAction actionWithTitle:@"Clear" style:UIAlertActionStyleDefault
+                                                        handler:^(UIAlertAction* action) {
+-            auto& system = Core::System::GetInstance();
+-            if (self.skylanderSlot) {
+-              bool removed = system.GetSkylanderPortal().RemoveSkylander(self.skylanderSlot - 1);
+-              if (removed && self.skylanderSlot != 0) {
+-                  self.skylanderSlot--;
+-              }
+-            }
++            [self presentSkylanderClearMenu];
+         }];
+         UIAlertAction* clearAllAction = [UIAlertAction actionWithTitle:@"Clear All" style:UIAlertActionStyleDefault
+                                                        handler:^(UIAlertAction* action) {
+-            auto& system = Core::System::GetInstance();
+-            if (self.skylanderSlot) {
+-              for (int i = 0; i < 16; i++) {
+-                  system.GetSkylanderPortal().RemoveSkylander(i);
+-              }
++            NSArray<NSString*>* failedNames = [self removeAllSkylanders];
++            if (failedNames.count > 0) {
++              [self showSkylanderSaveFailureForNames:failedNames];
+             }
+-            self.skylanderSlot = 0;
+         }];
+         [alert addAction:loadAction];
+         [alert addAction:clearAction];
+         [alert addAction:clearAllAction];
++        [alert addAction:[UIAlertAction actionWithTitle:DOLCoreLocalizedString(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+         [self presentViewController:alert animated:YES completion:nil];
+     }]
+     ]]];
+@@ -457,41 +466,299 @@ typedef NS_ENUM(NSInteger, DOLEmulationVisibleTouchPad) {
+   }
+ 
+   [[TCDeviceMotion shared] setMotionEnabled:false];
++
++  dispatch_async(dispatch_get_main_queue(), ^{
++    self->_skylanderEmulationEnded = YES;
++
++    // Save and close figures, and release the security-scoped access held for them.
++    if (self->_skylanderNames.count > 0) {
++      [self removeAllSkylanders];
++    }
++  });
++}
++
++#pragma mark - Skylanders Portal
++
++- (void)presentSkylanderPicker {
++  NSMutableArray<UTType*>* types = [[NSMutableArray alloc] init];
++
++  UTType* exportedType = [UTType exportedTypeWithIdentifier:@"me.oatmealdome.dolphinios.skylander-dumps"];
++  if (exportedType != nil) {
++    [types addObject:exportedType];
++  }
++
++  // Also add the system's type for each extension the desktop builds accept. If another installed
++  // app declares one of these extensions, the files get that app's type and the picker would grey
++  // them out if only our own type were listed.
++  for (NSString* extension in @[ @"sky", @"bin", @"dmp", @"dump" ]) {
++    UTType* type = [UTType typeWithFilenameExtension:extension conformingToType:UTTypeData];
++    if (type != nil && ![types containsObject:type]) {
++      [types addObject:type];
++    }
++  }
++
++  // Opens the document in place (not as a copy) so that the game's changes to the figure are saved
++  // back to the user's file. URLs from outside the app container are therefore security-scoped.
++  UIDocumentPickerViewController* pickerController = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types];
++  pickerController.delegate = self;
++  pickerController.modalPresentationStyle = UIModalPresentationPageSheet;
++  pickerController.allowsMultipleSelection = false;
++
++  [self presentViewController:pickerController animated:true completion:nil];
++}
++
++- (void)documentPickerWasCancelled:(UIDocumentPickerViewController*)controller {
++  INFO_LOG_FMT(IOS_USB, "Skylander load: file selection cancelled");
+ }
+ 
+ - (void)documentPicker:(UIDocumentPickerViewController*)controller didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
+-    NSString* sourcePath = [urls[0] path];
+-    std::string path = std::string([sourcePath UTF8String]);
+-    File::IOFile sky_file(path, "r+b");
+-    if (!sky_file)
+-    {
+-        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Failed to Open Skylander File!"
+-                                       message:nil
+-                                       preferredStyle:UIAlertControllerStyleAlert];
+-        [self presentViewController:alert animated:YES completion:nil];
+-        return;
++  NSURL* url = urls.firstObject;
++  if (url == nil || !url.isFileURL) {
++    ERROR_LOG_FMT(IOS_USB, "Skylander load: file picker returned no usable file URL");
++    [self showSkylanderErrorWithTitle:@"Failed to Open Skylander File!" message:@"No file was selected."];
++    return;
++  }
++
++  [self loadSkylanderFromURL:url];
++}
++
++- (void)loadSkylanderFromURL:(NSURL*)url {
++  // Only the file name is logged, not the full path.
++  NSString* fileName = url.lastPathComponent ?: @"";
++  const std::string logName = FoundationToCppString(fileName);
++
++  INFO_LOG_FMT(IOS_USB, "Skylander load: selected \"{}\"", logName);
++
++  // Files outside DolphiniOS's container (On My iPhone, Downloads, iCloud Drive, other apps) can only
++  // be opened while access to the security-scoped URL is held. This returns NO for URLs that do not
++  // need it, such as files already inside DolphiniOS's Documents folder; that is not an error.
++  const BOOL scoped = [url startAccessingSecurityScopedResource];
++  INFO_LOG_FMT(IOS_USB, "Skylander load: security-scoped access {}",
++               scoped ? "granted" : "not required for this URL");
++
++  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++    auto result = std::make_shared<IOS::HLE::USB::SkylanderFileOpenResult>();
++
++    // A coordinated read makes a file provider (e.g. iCloud Drive) download the file first if only a
++    // placeholder is on the device. It can block, so it runs off the main thread.
++    __block bool opened = false;
++    NSError* coordinatorError = nil;
++    NSFileCoordinator* coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
++    [coordinator coordinateReadingItemAtURL:url options:0 error:&coordinatorError byAccessor:^(NSURL* readURL) {
++      *result = IOS::HLE::USB::OpenSkylanderFile(std::string(readURL.fileSystemRepresentation));
++      opened = true;
++    }];
++
++    if (!opened) {
++      WARN_LOG_FMT(IOS_USB, "Skylander load: file coordination failed ({} {}), opening directly",
++                   FoundationToCppString(coordinatorError.domain ?: @"unknown"),
++                   static_cast<long>(coordinatorError.code));
++      *result = IOS::HLE::USB::OpenSkylanderFile(std::string(url.fileSystemRepresentation));
+     }
+-    std::array<u8, 0x40 * 0x10> file_data;
+-    if (!sky_file.ReadBytes(file_data.data(), file_data.size()))
+-    {
+-        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Failed to Read Skylander File!"
+-                                       message:nil
+-                                       preferredStyle:UIAlertControllerStyleAlert];
+-        [self presentViewController:alert animated:YES completion:nil];
+-        return;
++
++    dispatch_async(dispatch_get_main_queue(), ^{
++      [self finishLoadingSkylander:result url:url scoped:scoped fileName:fileName];
++    });
++  });
++}
++
++- (void)finishLoadingSkylander:(std::shared_ptr<IOS::HLE::USB::SkylanderFileOpenResult>)result url:(NSURL*)url scoped:(BOOL)scoped fileName:(NSString*)fileName {
++  using IOS::HLE::USB::SkylanderFileStatus;
++
++  const std::string logName = FoundationToCppString(fileName);
++
++  if (_skylanderEmulationEnded) {
++    // Emulation stopped while the file was being opened (e.g. during an iCloud download). The
++    // end-of-emulation cleanup has already run, so don't put the figure on the portal.
++    result->file.Close();
++    if (scoped) {
++      [url stopAccessingSecurityScopedResource];
+     }
+-    auto& system = Core::System::GetInstance();
+-    std::pair<u16, u16> id_var = system.GetSkylanderPortal().CalculateIDs(file_data);
+-    u8 portal_slot = system.GetSkylanderPortal().LoadSkylander(std::make_unique<IOS::HLE::USB::SkylanderFigure>(std::move(sky_file)));
+-    if (portal_slot == 0xFF)
+-    {
+-        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Failed to Load Skylander File!"
+-                                       message:nil
+-                                       preferredStyle:UIAlertControllerStyleAlert];
+-        [self presentViewController:alert animated:YES completion:nil];
+-        return;
++
++    INFO_LOG_FMT(IOS_USB, "Skylander load: \"{}\" discarded because emulation has ended", logName);
++    return;
++  }
++
++  if (result->status != SkylanderFileStatus::Success) {
++    if (scoped) {
++      [url stopAccessingSecurityScopedResource];
++    }
++
++    const int error = result->error_code;
++    ERROR_LOG_FMT(IOS_USB, "Skylander load: \"{}\": {} (errno {}: {}, size {})", logName,
++                  IOS::HLE::USB::SkylanderFileStatusToString(result->status), error,
++                  error != 0 ? std::strerror(error) : "none", result->file_size);
++
++    NSString* title;
++    NSString* message;
++
++    switch (result->status) {
++    case SkylanderFileStatus::OpenFailed:
++      title = @"Failed to Open Skylander File!";
++      if (error == EPERM || error == EACCES) {
++        message = [NSString stringWithFormat:@"DolphiniOS does not have permission to open \"%@\". Try selecting it again from the Files picker.", fileName];
++      } else if (error == ENOENT) {
++        message = [NSString stringWithFormat:@"\"%@\" could not be found. It may have been moved, deleted, or not downloaded to this device.", fileName];
++      } else {
++        message = [NSString stringWithFormat:@"\"%@\" could not be opened (%s).", fileName, error != 0 ? std::strerror(error) : "unknown error"];
++      }
++      break;
++    case SkylanderFileStatus::TooSmall:
++      title = @"Failed to Read Skylander File!";
++      message = [NSString stringWithFormat:@"\"%@\" is %llu bytes, but a Skylander figure dump is at least %u bytes. The file may be incomplete or is not a Skylander dump.", fileName, static_cast<unsigned long long>(result->file_size), static_cast<unsigned>(IOS::HLE::USB::FIGURE_SIZE)];
++      break;
++    case SkylanderFileStatus::ReadFailed:
++    default:
++      title = @"Failed to Read Skylander File!";
++      message = [NSString stringWithFormat:@"An error occurred while reading \"%@\".", fileName];
++      break;
+     }
+-    self.skylanderSlot = portal_slot + 1;
++
++    [self showSkylanderErrorWithTitle:title message:message];
++    return;
++  }
++
++  INFO_LOG_FMT(IOS_USB, "Skylander load: read {} bytes from \"{}\"{}", result->file_size, logName,
++               result->read_only ? " (read-only)" : "");
++
++  auto& portal = Core::System::GetInstance().GetSkylanderPortal();
++  const std::pair<u16, u16> ids = portal.CalculateIDs(result->data);
++
++  NSString* displayName = fileName;
++  const auto it = IOS::HLE::USB::list_skylanders.find(ids);
++  if (it != IOS::HLE::USB::list_skylanders.end()) {
++    displayName = CToFoundationString(it->second.name);
++  } else {
++    WARN_LOG_FMT(IOS_USB, "Skylander load: unknown figure id {:#06x} variant {:#06x}; loading anyway",
++                 ids.first, ids.second);
++  }
++
++  const u8 portalSlot = portal.LoadSkylander(std::make_unique<IOS::HLE::USB::SkylanderFigure>(std::move(result->file)));
++  if (portalSlot == 0xFF) {
++    // LoadSkylander destroyed the figure, which closed its file.
++    if (scoped) {
++      [url stopAccessingSecurityScopedResource];
++    }
++
++    ERROR_LOG_FMT(IOS_USB, "Skylander load: portal has no free slot for \"{}\"", logName);
++    [self showSkylanderErrorWithTitle:@"Failed to Load Skylander File!"
++                              message:[NSString stringWithFormat:@"The portal is full (%u figures). Clear a Skylander and try again.", static_cast<unsigned>(MAX_SKYLANDERS)]];
++    return;
++  }
++
++  NSNumber* key = @(portalSlot);
++
++  // A slot is only reused after its previous figure was removed; release anything still held for it.
++  [self releaseSkylanderAccessForSlot:key];
++  if (scoped) {
++    _skylanderScopedURLs[key] = url;
++  }
++  _skylanderNames[key] = displayName;
++
++  INFO_LOG_FMT(IOS_USB, "Skylander load: \"{}\" ({}) placed in portal slot {}", logName,
++               FoundationToCppString(displayName), portalSlot);
++
++  if (result->read_only) {
++    [self showSkylanderErrorWithTitle:@"Skylander Loaded Read-Only"
++                              message:[NSString stringWithFormat:@"\"%@\" is in a location DolphiniOS cannot write to, so progress for this Skylander will not be saved.", fileName]];
++  }
++}
++
++- (void)presentSkylanderClearMenu {
++  if (_skylanderNames.count == 0) {
++    [self showSkylanderErrorWithTitle:@"No Skylanders Loaded" message:@"There are no Skylanders on the portal."];
++    return;
++  }
++
++  UIAlertController* clearAlert = [UIAlertController alertControllerWithTitle:@"Clear Skylander"
++                                                                       message:nil
++                                                                preferredStyle:UIAlertControllerStyleAlert];
++
++  NSArray<NSNumber*>* slots = [_skylanderNames.allKeys sortedArrayUsingSelector:@selector(compare:)];
++  for (NSNumber* slot in slots) {
++    NSString* title = [NSString stringWithFormat:@"%@ (slot %u)", _skylanderNames[slot], slot.unsignedIntValue + 1];
++    [clearAlert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDestructive handler:^(UIAlertAction*) {
++      [self removeSkylanderInSlot:slot];
++    }]];
++  }
++
++  [clearAlert addAction:[UIAlertAction actionWithTitle:DOLCoreLocalizedString(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
++
++  [self presentViewController:clearAlert animated:true completion:nil];
++}
++
++- (void)removeSkylanderInSlot:(NSNumber*)slot {
++  // Saves the figure back to its file and closes it before access is released.
++  auto& portal = Core::System::GetInstance().GetSkylanderPortal();
++  const bool removed = portal.RemoveSkylander(slot.unsignedCharValue);
++  const bool saveFailed = portal.DidLastSaveFail(slot.unsignedCharValue);
++  INFO_LOG_FMT(IOS_USB, "Skylander: cleared portal slot {} ({}{})", slot.unsignedIntValue,
++               removed ? "removed" : "was not ready", saveFailed ? ", save failed" : "");
++
++  NSString* name = _skylanderNames[slot];
++
++  [self releaseSkylanderAccessForSlot:slot];
++  [_skylanderNames removeObjectForKey:slot];
++
++  if (saveFailed) {
++    [self showSkylanderSaveFailureForNames:@[ name ?: @"The Skylander" ]];
++  }
++}
++
++// Returns the names of figures whose progress could not be saved to their files.
++- (NSArray<NSString*>*)removeAllSkylanders {
++  NSMutableArray<NSString*>* failedNames = [[NSMutableArray alloc] init];
++
++  auto& portal = Core::System::GetInstance().GetSkylanderPortal();
++  for (u8 i = 0; i < MAX_SKYLANDERS; i++) {
++    // Saves and closes the figure in the slot, if there is one.
++    portal.RemoveSkylander(i);
++
++    NSString* name = _skylanderNames[@(i)];
++    if (name != nil && portal.DidLastSaveFail(i)) {
++      [failedNames addObject:name];
++    }
++  }
++
++  for (NSURL* url in _skylanderScopedURLs.allValues) {
++    [url stopAccessingSecurityScopedResource];
++  }
++
++  [_skylanderScopedURLs removeAllObjects];
++  [_skylanderNames removeAllObjects];
++
++  INFO_LOG_FMT(IOS_USB, "Skylander: cleared all portal slots ({} could not be saved)",
++               static_cast<unsigned long>(failedNames.count));
++
++  return failedNames;
++}
++
++- (void)showSkylanderSaveFailureForNames:(NSArray<NSString*>*)names {
++  [self showSkylanderErrorWithTitle:@"Skylander Progress Not Saved"
++                            message:[NSString stringWithFormat:@"Progress for %@ could not be saved to its file. Changes made since it was last saved are lost.", [names componentsJoinedByString:@", "]]];
++}
++
++- (void)releaseSkylanderAccessForSlot:(NSNumber*)slot {
++  NSURL* url = _skylanderScopedURLs[slot];
++  if (url != nil) {
++    [url stopAccessingSecurityScopedResource];
++    [_skylanderScopedURLs removeObjectForKey:slot];
++  }
++}
++
++- (void)showSkylanderErrorWithTitle:(NSString*)title message:(NSString*)message {
++  UIAlertController* alert = [UIAlertController alertControllerWithTitle:title
++                                                                 message:message
++                                                          preferredStyle:UIAlertControllerStyleAlert];
++  [alert addAction:[UIAlertAction actionWithTitle:DOLCoreLocalizedString(@"OK") style:UIAlertActionStyleDefault handler:nil]];
++
++  // Present above anything already on screen (e.g. another alert).
++  UIViewController* presenter = self;
++  while (presenter.presentedViewController != nil && !presenter.presentedViewController.isBeingDismissed) {
++    presenter = presenter.presentedViewController;
++  }
++
++  [presenter presentViewController:alert animated:true completion:nil];
+ }
+ 
+ @end
