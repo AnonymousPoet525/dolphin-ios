@@ -62,15 +62,27 @@ jobs:
             exit 1
           fi
 
-      - name: Select Xcode 26
+      - name: Select Xcode 26.0 (the toolchain the official 5.0.0b6 was built with)
         run: |
           ls -d /Applications/Xcode*.app | tee "$OUT/xcode-installed.txt"
-          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -v -i -E 'beta|_rc' | sort -V | tail -n 1)
+          # The official 5.0.0b6 IPA records DTXcode 2600 / DTXcodeBuild 17A324 (Xcode 26.0, iOS 26.0
+          # SDK). Newer Xcode 26.x compilers reject the fmt version pinned by v5.0.0b6 (consteval error
+          # in fmt/chrono.h), so use the matching 26.0 toolchain instead of changing the submodule.
+          WANT_BUILD=17A324
+          XCODE_APP=""
+          for app in $(ls -d /Applications/Xcode_26.0*.app 2>/dev/null | sort -V); do
+            build=$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version | awk '/Build version/ {print $3}')
+            echo "$app -> build $build" | tee -a "$OUT/xcode-installed.txt"
+            if [ "$build" = "$WANT_BUILD" ]; then
+              XCODE_APP="$app"
+            fi
+          done
           if [ -z "$XCODE_APP" ]; then
-            XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+            XCODE_APP=$(ls -d /Applications/Xcode_26.0*.app 2>/dev/null | sort -V | tail -n 1)
+            echo "::warning::No Xcode with build $WANT_BUILD; falling back to $XCODE_APP"
           fi
           if [ -z "$XCODE_APP" ]; then
-            echo "::error::No Xcode 26 installation on this runner"
+            echo "::error::No Xcode 26.0 installation on this runner"
             exit 1
           fi
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
