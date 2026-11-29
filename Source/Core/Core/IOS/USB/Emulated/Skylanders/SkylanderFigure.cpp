@@ -13,6 +13,7 @@
 #include <mbedtls/md5.h>
 
 #include "Common/BitUtils.h"
+#include "Common/CommonFuncs.h"
 #include "Common/CommonTypes.h"
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
@@ -165,13 +166,37 @@ bool SkylanderFigure::Create(u16 sky_id, u16 sky_var,
 
   PopulateKeys();
 
-  Save();
+  // A figure whose file could not be written was not created.
+  return Save();
+}
+bool SkylanderFigure::Save()
+{
+  m_last_save_failed = true;
+
+  if (!m_sky_file.Seek(0, File::SeekOrigin::Begin) ||
+      !m_sky_file.WriteBytes(m_data.data(), FIGURE_SIZE))
+  {
+    ERROR_LOG_FMT(IOS_USB, "Failed to write Skylander figure data: {}",
+                  Common::LastStrerrorString());
+    return false;
+  }
+
+  // Push the data out of the stdio buffer so progress survives the process being killed while the
+  // figure is still on the portal (e.g. force-closing the app). This is not an fsync: data the OS
+  // has not yet written to storage can still be lost on sudden power loss.
+  if (!m_sky_file.Flush())
+  {
+    ERROR_LOG_FMT(IOS_USB, "Failed to flush Skylander figure data: {}",
+                  Common::LastStrerrorString());
+    return false;
+  }
+
+  m_last_save_failed = false;
   return true;
 }
-void SkylanderFigure::Save()
+bool SkylanderFigure::LastSaveFailed() const
 {
-  m_sky_file.Seek(0, File::SeekOrigin::Begin);
-  m_sky_file.WriteBytes(m_data.data(), FIGURE_SIZE);
+  return m_last_save_failed;
 }
 
 void SkylanderFigure::GetBlock(u8 index, u8* dest) const

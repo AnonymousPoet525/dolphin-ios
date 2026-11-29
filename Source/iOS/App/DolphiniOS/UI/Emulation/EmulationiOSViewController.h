@@ -18,8 +18,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (strong, nonatomic) IBOutletCollection(TCView) NSArray* touchPads;
 
-@property unsigned int skylanderSlot;
-
 @end
 
 NS_ASSUME_NONNULL_END

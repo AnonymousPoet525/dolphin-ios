@@ -16,6 +16,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/IOS/USB/Emulated/Skylanders/SkylanderCrypto.h"
 #include "Core/System.h"
+#include "VideoCommon/OnScreenDisplay.h"
 
 namespace IOS::HLE::USB
 {
@@ -1254,6 +1255,20 @@ void SkylanderPortal::QueryBlock(u8 sky_num, u8 block, u8* reply_buf)
   }
 }
 
+// Saves a figure that is on the portal. When saving starts failing, shows an on-screen warning once
+// (not on every write while it keeps failing); the failure is also logged by Save().
+static void SaveFigureAndWarnOnFailure(u8 sky_num, SkylanderFigure& figure)
+{
+  const bool was_failing = figure.LastSaveFailed();
+  if (!figure.Save() && !was_failing)
+  {
+    OSD::AddMessage(fmt::format("Skylander in portal slot {} could not be saved to its file. "
+                                "Progress since its last save will be lost when it is removed.",
+                                sky_num + 1),
+                    OSD::Duration::VERY_LONG, OSD::Color::RED);
+  }
+}
+
 void SkylanderPortal::WriteBlock(u8 sky_num, u8 block, const u8* to_write_buf, u8* reply_buf)
 {
   if (!IsSkylanderNumberValid(sky_num) || !IsBlockNumberValid(block))
@@ -1268,9 +1283,13 @@ void SkylanderPortal::WriteBlock(u8 sky_num, u8 block, const u8* to_write_buf, u
 
   if (skylander.status & 1)
   {
+    // The write is acknowledged even if saving to the file fails. The figure's data is updated in
+    // memory, so the game stays consistent with what it reads back, and the protocol's only failure
+    // reply (0x01) means "no figure in this slot", which games don't expect mid-write. The user is
+    // warned instead.
     reply_buf[1] = (0x10 | sky_num);
     skylander.figure->SetBlock(block, to_write_buf);
-    skylander.figure->Save();
+    SaveFigureAndWarnOnFailure(sky_num, *skylander.figure);
   }
   else
   {
@@ -1287,9 +1306,10 @@ bool SkylanderPortal::RemoveSkylander(u8 sky_num)
   std::lock_guard lock(sky_mutex);
   auto& skylander = skylanders[sky_num];
 
-  if (skylander.figure->FileIsOpen())
+  // The slot may never have held a figure (e.g. "Clear All" on a partially filled portal).
+  if (skylander.figure && skylander.figure->FileIsOpen())
   {
-    skylander.figure->Save();
+    SaveFigureAndWarnOnFailure(sky_num, *skylander.figure);
     skylander.figure->Close();
   }
 
@@ -1302,6 +1322,16 @@ bool SkylanderPortal::RemoveSkylander(u8 sky_num)
   }
 
   return false;
+}
+
+bool SkylanderPortal::DidLastSaveFail(u8 sky_num)
+{
+  if (!IsSkylanderNumberValid(sky_num))
+    return false;
+
+  std::lock_guard lock(sky_mutex);
+  const auto& figure = skylanders[sky_num].figure;
+  return figure && figure->LastSaveFailed();
 }
 
 u8 SkylanderPortal::LoadSkylander(std::unique_ptr<SkylanderFigure> figure)

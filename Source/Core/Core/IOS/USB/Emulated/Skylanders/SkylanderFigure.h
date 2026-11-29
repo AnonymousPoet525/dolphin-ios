@@ -64,9 +64,13 @@ public:
   SkylanderFigure(File::IOFile file);
   bool Create(u16 sky_id, u16 sky_var,
               std::optional<std::array<u8, 4>> requested_nuid = std::nullopt);
-  void Save();
+  // Writes the figure to its file and flushes it. Returns false (and logs) on failure.
+  bool Save();
   void Close();
   bool FileIsOpen() const;
+  // True if the most recent Save() failed. Every save writes the whole figure, so once a later save
+  // succeeds the file is complete again.
+  bool LastSaveFailed() const;
   void GetBlock(u8 index, u8* dest) const;
   void SetBlock(u8 block, const u8* buf);
   void DecryptFigure(std::array<u8, FIGURE_SIZE>* dest) const;
@@ -81,5 +85,6 @@ private:
 
   File::IOFile m_sky_file;
   std::array<u8, FIGURE_SIZE> m_data;
+  bool m_last_save_failed = false;
 };
 }  // namespace IOS::HLE::USB
