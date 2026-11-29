@@ -86,9 +86,9 @@ jobs:
             exit 1
           fi
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
-          if ! xcodebuild -showsdks | grep -q 'iphoneos'; then
-            xcodebuild -downloadPlatform iOS
-          fi
+          # Hosted runners only preinstall the iOS platform for the default Xcode; without it,
+          # "generic/platform=iOS" is rejected with "iOS 26.0 is not installed".
+          xcodebuild -downloadPlatform iOS 2>&1 | tail -n 20 | tee "$OUT/ios-platform-download.txt"
           {
             echo "Selected: $XCODE_APP"
             xcodebuild -version
