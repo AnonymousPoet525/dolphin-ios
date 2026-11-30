@@ -26,6 +26,9 @@ check() {
 }
 
 plist_value() { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }
+# plutil treats "." in a key as a path separator, so entitlement keys like
+# com.apple.developer.kernel.increased-memory-limit need PlistBuddy (":"-separated paths).
+entitlement_value() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null; }
 has_string() { LC_ALL=C grep -a -q -F "$2" "$1"; }
 
 : > "$REPORT"
@@ -57,9 +60,9 @@ codesign -d --entitlements - --xml "$APP" > "$WORK/entitlements.plist" 2>/dev/nu
   echo
 } >> "$REPORT"
 check "get-task-allow = true (required for StikDebug to attach and enable JIT)" \
-  test "$(plist_value "$WORK/entitlements.plist" get-task-allow)" = "true"
+  test "$(entitlement_value "$WORK/entitlements.plist" get-task-allow)" = "true"
 check "increased-memory-limit = true" \
-  test "$(plist_value "$WORK/entitlements.plist" com.apple.developer.kernel.increased-memory-limit)" = "true"
+  test "$(entitlement_value "$WORK/entitlements.plist" com.apple.developer.kernel.increased-memory-limit)" = "true"
 
 {
   echo "Main executable signature:"
